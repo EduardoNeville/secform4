@@ -26,7 +26,7 @@ Insider buys and sales, 13D/13G filings, institutional holders and hedge-fund po
 
 - verdict: **keyless** — Insider buys/sales, 13D/13G filings, institutional holders, hedge fund portfolios
 
-- `keyless` SEC EDGAR Company Facts — https://data.sec.gov/api/xbrl/companyfacts/CIK0000320193.json (200, 3859564B) Comprehensive XBRL financial facts; requires descriptive User-Agent (e.g., 'OpenoidBot/0.1 (+contact: local)')
+- `keyless` SEC EDGAR Company Facts — https://data.sec.gov/api/xbrl/companyfacts/CIK0000320193.json (200, 3859564B) Comprehensive XBRL financial facts; requires descriptive User-Agent (e.g., 'OpenoidBot/0.1 (+https://openoid.eduardoneville.com)')
 - `keyless` SEC EDGAR Submissions (Form 4, 13D, 13G) — https://data.sec.gov/submissions/CIK0000320193.json (200, 163883B) Includes insiderTransactionForIssuerExists flag and filing history; same UA requirement
 - `keyless` SEC EDGAR Full-Text Search — https://efts.sec.gov/LATEST/search-index?q=form+4+apple (200, 62640B) Search across all EDGAR filings including Form 4
 
