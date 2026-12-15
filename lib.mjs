@@ -1,8 +1,11 @@
-// Shared plumbing for the secform4 handlers: fetch with an SSRF guard, a small
-// TTL cache so repeated calls (and the smoke test) do not hammer the origin, and
-// the HTML table reader used by every endpoint. No npm deps.
+// Shared plumbing for the secform4 handlers: HTTP fetch with an IP-pinned SSRF
+// guard, a small TTL cache so repeated calls (and the smoke test) do not hammer
+// the origin, and the HTML table reader used by every endpoint. No npm deps.
 import dns from 'node:dns/promises';
+import http from 'node:http';
+import https from 'node:https';
 import { isIP } from 'node:net';
+import zlib from 'node:zlib';
 
 const UA = 'OpenoidBot/0.1 (+https://openoid.eduardoneville.com)';
 const CACHE_TTL_MS = 10 * 60 * 1000;
@@ -36,10 +39,20 @@ function isPrivateIp(ip) {
   if (low === '::1' || low === '::') return true;
   if (low.startsWith('fe80') || low.startsWith('fc') || low.startsWith('fd')) return true;
   const mapped = low.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-  return mapped ? isPrivateIp(mapped[1]) : false;
+  if (mapped) return isPrivateIp(mapped[1]);
+  // WHATWG URL normalises ::ffff:10.0.0.1 to ::ffff:a00:1.
+  const mappedHex = low.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (mappedHex) {
+    const hi = parseInt(mappedHex[1], 16);
+    const lo = parseInt(mappedHex[2], 16);
+    return isPrivateIp([hi >> 8, hi & 255, lo >> 8, lo & 255].join('.'));
+  }
+  return false;
 }
 
-export async function assertPublicUrl(raw) {
+// Invariant: each hop resolves the hostname once, connects to that pinned IP via
+// a custom lookup, and any redirect hop is resolved and validated again before use.
+export async function resolvePublicUrl(raw) {
   let u;
   try {
     u = new URL(String(raw));
@@ -48,13 +61,18 @@ export async function assertPublicUrl(raw) {
   }
   if (u.protocol !== 'http:' && u.protocol !== 'https:') throw bad('only http and https are allowed');
   const host = u.hostname.replace(/^\[|\]$/g, '');
-  const addrs = isIP(host) ? [{ address: host }] : await dns.lookup(host, { all: true }).catch(() => {
+  const literal = isIP(host);
+  if (literal) {
+    if (isPrivateIp(host)) throw new ToolError('blocked_target', `refusing to fetch private address ${host}`);
+    return { url: u, address: host, family: literal };
+  }
+  const addrs = await dns.lookup(host, { all: true }).catch(() => {
     throw new ToolError('dns_failure', `cannot resolve ${host}`);
   });
-  for (const a of addrs) {
-    if (isPrivateIp(a.address)) throw new ToolError('blocked_target', `refusing to fetch private address ${a.address}`);
-  }
-  return u;
+  const blocked = addrs.find((a) => isPrivateIp(a.address));
+  if (blocked) throw new ToolError('blocked_target', `refusing to fetch private address ${blocked.address}`);
+  if (!addrs.length) throw new ToolError('dns_failure', `cannot resolve ${host}`);
+  return { url: u, address: addrs[0].address, family: addrs[0].family };
 }
 
 // ---------------------------------------------------------------- fetch + cache
@@ -95,23 +113,106 @@ function pace() {
   return turn;
 }
 
-async function readCapped(res, maxBytes) {
-  let bytes = 0;
-  const chunks = [];
-  for await (const chunk of res.body) {
-    bytes += chunk.length;
-    if (bytes > maxBytes) {
-      chunks.push(Buffer.from(chunk).subarray(0, Math.max(0, chunk.length - (bytes - maxBytes))));
-      return Buffer.concat(chunks).toString('utf8');
-    }
-    chunks.push(Buffer.from(chunk));
+function decoderFor(encoding) {
+  const enc = String(encoding || '').toLowerCase().split(',').map((s) => s.trim()).filter(Boolean).pop();
+  if (enc === 'gzip' || enc === 'x-gzip') return zlib.createGunzip();
+  if (enc === 'deflate') return zlib.createInflate();
+  if (enc === 'br') return zlib.createBrotliDecompress();
+  return null;
+}
+
+function readCapped(stream, maxBytes, onLimit) {
+  return new Promise((resolve, reject) => {
+    let bytes = 0;
+    let done = false;
+    const chunks = [];
+    const finish = () => {
+      if (done) return;
+      done = true;
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    };
+    stream.on('data', (chunk) => {
+      if (done) return;
+      const take = chunk.subarray(0, Math.max(0, maxBytes - bytes));
+      if (take.length) {
+        chunks.push(Buffer.from(take));
+        bytes += take.length;
+      }
+      if (bytes >= maxBytes) {
+        finish();
+        onLimit?.();
+        stream.destroy();
+      }
+    });
+    stream.on('end', finish);
+    stream.on('error', (err) => {
+      if (done) return;
+      done = true;
+      reject(err);
+    });
+  });
+}
+
+const REDIRECT_CODES = new Set([301, 302, 303, 307, 308]);
+const MAX_REDIRECTS = 5;
+
+function pinnedLookup(address, family) {
+  return (hostname, options, callback) => {
+    if (options?.all) callback(null, [{ address, family }]);
+    else callback(null, address, family);
+  };
+}
+
+function requestOnce(target, { method, body, accept, timeoutMs, maxBytes }) {
+  const host = target.url.hostname.replace(/^\[|\]$/g, '');
+  const headers = { 'user-agent': UA, accept, host: target.url.host };
+  if (body) {
+    headers['content-type'] = 'application/json';
+    headers['content-length'] = Buffer.byteLength(body);
   }
-  return Buffer.concat(chunks).toString('utf8');
+  const options = {
+    hostname: host,
+    port: target.url.port || undefined,
+    path: target.url.pathname + target.url.search,
+    method,
+    headers,
+    lookup: pinnedLookup(target.address, target.family),
+  };
+  if (target.url.protocol === 'https:' && !isIP(host)) options.servername = host;
+  const mod = target.url.protocol === 'https:' ? https : http;
+  return new Promise((resolve, reject) => {
+    const req = mod.request(options, (res) => {
+      const location = res.headers.location;
+      if (REDIRECT_CODES.has(res.statusCode) && location) {
+        res.resume();
+        resolve({ redirect: location, status: res.statusCode });
+        return;
+      }
+      const decoder = decoderFor(res.headers['content-encoding']);
+      let stream = res;
+      if (decoder) {
+        res.on('error', (err) => decoder.destroy(err));
+        res.pipe(decoder);
+        stream = decoder;
+      }
+      readCapped(stream, maxBytes, () => {
+        decoder?.destroy();
+        res.destroy();
+      }).then(
+        (text) => resolve({ status: res.statusCode, contentType: res.headers['content-type'] || '', text }),
+        (err) => reject(err instanceof ToolError ? err : new ToolError('fetch_failure', `${err.name}: ${err.message}`))
+      );
+    });
+    req.setTimeout(timeoutMs, () => req.destroy(new ToolError('fetch_failure', `request timed out after ${timeoutMs} ms`)));
+    req.on('error', (err) => reject(err instanceof ToolError ? err : new ToolError('fetch_failure', `${err.name}: ${err.message}`)));
+    if (body) req.write(body);
+    req.end();
+  });
 }
 
 export async function fetchDoc(url, { method = 'GET', body, accept = 'text/html,*/*', timeoutMs = 25_000, maxBytes = 4_000_000, cacheTtlMs = CACHE_TTL_MS } = {}) {
-  const target = await assertPublicUrl(url);
-  const key = `${method} ${target.href} ${body ?? ''}`;
+  const target = await resolvePublicUrl(url);
+  const key = `${method} ${target.url.href} ${body ?? ''}`;
   const cached = cacheGet(key);
   if (cached) return cached;
   const pending = inFlight.get(key);
@@ -119,24 +220,27 @@ export async function fetchDoc(url, { method = 'GET', body, accept = 'text/html,
 
   const request = (async () => {
     await pace();
-    const res = await fetch(target, {
-      method,
-      redirect: 'follow',
-      headers: { 'user-agent': UA, accept, ...(body ? { 'content-type': 'application/json' } : {}) },
-      body,
-      signal: AbortSignal.timeout(timeoutMs),
-    }).catch((err) => {
-      throw new ToolError('fetch_failure', `${err.name}: ${err.message}`);
-    });
-
-    const text = await readCapped(res, maxBytes);
-    if (res.status >= 400) {
-      const code = res.status === 404 ? 'not_found' : res.status === 429 ? 'rate_limited' : 'upstream_error';
-      throw new ToolError(code, `upstream responded ${res.status}`, { status: res.status });
+    let current = target;
+    let reqMethod = method;
+    let reqBody = body;
+    for (let hop = 0; ; hop += 1) {
+      const res = await requestOnce(current, { method: reqMethod, body: reqBody, accept, timeoutMs, maxBytes });
+      if (!res.redirect) {
+        if (res.status >= 400) {
+          const code = res.status === 404 ? 'not_found' : res.status === 429 ? 'rate_limited' : 'upstream_error';
+          throw new ToolError(code, `upstream responded ${res.status}`, { status: res.status });
+        }
+        const doc = { finalUrl: current.url.href, status: res.status, contentType: res.contentType, text: res.text };
+        if (cacheTtlMs > 0) cacheSet(key, doc, cacheTtlMs);
+        return doc;
+      }
+      if (hop >= MAX_REDIRECTS) throw new ToolError('upstream_error', 'too many redirects');
+      if (res.status === 303 || ((res.status === 301 || res.status === 302) && reqMethod === 'POST')) {
+        reqMethod = 'GET';
+        reqBody = undefined;
+      }
+      current = await resolvePublicUrl(new URL(res.redirect, current.url).href);
     }
-    const doc = { finalUrl: res.url || target.href, status: res.status, contentType: res.headers.get('content-type') || '', text };
-    if (cacheTtlMs > 0) cacheSet(key, doc, cacheTtlMs);
-    return doc;
   })();
 
   inFlight.set(key, request);
