@@ -10,8 +10,9 @@ live in [`BRIEF.md`](BRIEF.md); the paid-listing spec is in [`UPSTREAM.md`](UPST
 Node 22+, zero dependencies.
 
 ```sh
-node server.mjs        # listens on 0.0.0.0:8080 (PORT and HOST override)
-node test/smoke.mjs    # live shape test -> "12 ok" (~11 s)
+node server.mjs        # listens on 0.0.0.0:8080 (PORT and HOST override; PORT=0 picks a free port)
+node test/contract.mjs # offline HTTP surface checks -> "contract ok"
+node test/smoke.mjs    # live shape test -> "13 ok" (~12 s)
 node test/unit.mjs     # offline checks -> "unit ok"
 ```
 

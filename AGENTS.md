@@ -11,12 +11,13 @@ Human quickstart: `README.md`.
 node --check handler.mjs
 node --check server.mjs
 node test/unit.mjs        # offline checks, prints "unit ok"
-node test/smoke.mjs       # live network, exits 0, prints "12 ok"
+node test/contract.mjs    # offline HTTP surface checks, prints "contract ok"
+node test/smoke.mjs       # live network, exits 0, prints "13 ok" (~12 s)
 ```
 
-Contract check: start the server (`PORT=8080 node server.mjs`) and hit
-`GET /health`, `GET /openapi.json`, and one `POST /v1/run`
-(`{"endpoint":"secform4--~get_insider_buys","input":{}}`).
+Contract check: `node test/contract.mjs` spawns the server on `PORT=0` and hits
+`GET /health`, `GET /openapi.json`, and the `/v1/run` envelopes and errors; the
+manual curl equivalent still works after `PORT=8080 node server.mjs`.
 
 ## What never to change
 
@@ -47,6 +48,6 @@ Contract check: start the server (`PORT=8080 node server.mjs`) and hit
 
 ## Done means
 
-`node --check handler.mjs` and `node --check server.mjs` pass, `node test/unit.mjs`
-and `node test/smoke.mjs` exit 0, `/health` + `/openapi.json` + one `/v1/run`
-check pass, and the commit is clean on `master`.
+`node --check handler.mjs` and `node --check server.mjs` pass, `node test/unit.mjs`,
+`node test/contract.mjs` and `node test/smoke.mjs` exit 0, and the commit is clean
+on `master`.

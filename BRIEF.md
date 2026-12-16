@@ -57,12 +57,12 @@ None. Keyless.
 - deploy: push `openoid-gateway` `main` (CI rebuilds both images and runs `docker compose up -d --wait`); recreate the backend after a submodule bump
 
 ## Verification
-- `node test/smoke.mjs` → live origin, prints `12 ok` (~11 s); `node test/unit.mjs` → offline, prints `unit ok`
-- contract check (after `PORT=8080 node server.mjs`):
+- `node test/smoke.mjs` → live origin, prints `13 ok` (~12 s); `node test/unit.mjs` → offline, prints `unit ok`; `node test/contract.mjs` → offline HTTP surface check on `PORT=0`, prints `contract ok`
+- manual contract check (after `PORT=8080 node server.mjs`; also covered by `node test/contract.mjs`):
   - `curl -s localhost:8080/health` → `{"ok":true,"provider":"secform4","endpoints":11}`
   - `curl -s localhost:8080/openapi.json` → OpenAPI document naming all 11 ids
   - `curl -s -X POST localhost:8080/v1/run -H 'content-type: application/json' -d '{"endpoint":"secform4--~get_insider_buys","input":{}}'` → `{"ok":true,...}`
-- both pass before the gateway registers it
+- all pass before the gateway registers it
 
 ## Pointers
 `UPSTREAM.md` (reverse-engineering brief, input specs), `README.md` (run it, measured gaps vs paid), `AGENTS.md` (rules for editing this repo).
