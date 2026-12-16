@@ -376,6 +376,20 @@ try {
       assert.ok(elapsed >= 550 && elapsed < 800, `redirect chain rejected after ${elapsed} ms`);
     }
 
+    // A hung DNS lookup is bounded by the same fetch budget and rejects with
+    // dns_failure instead of waiting on the resolver forever.
+    {
+      dns.lookup = () => new Promise(() => {});
+      skipPacing();
+      const started = realNow();
+      await assert.rejects(
+        fetchDoc('http://dns-hang.test/hang', { cacheTtlMs: 0, timeoutMs: 150 }),
+        (err) => err.code === 'dns_failure'
+      );
+      const elapsed = realNow() - started;
+      assert.ok(elapsed >= 100 && elapsed < 700, `dns timeout rejected after ${elapsed} ms`);
+    }
+
     // Deadline-aware pacing: a fetch queued behind the 1 s gap with a shorter
     // budget fails with fetch_failure instead of waiting past its budget, and
     // leaves the pacing watermark intact for the next fetch.

@@ -56,7 +56,8 @@ function isPrivateIp(ip) {
 
 // Invariant: each hop resolves the hostname once, connects to that pinned IP via
 // a custom lookup, and any redirect hop is resolved and validated again before use.
-export async function resolvePublicUrl(raw) {
+// `dns.lookup` has no AbortSignal, so the lookup races the shared fetch deadline.
+export async function resolvePublicUrl(raw, { deadline = Date.now() + FETCH_TIMEOUT_MS } = {}) {
   let u;
   try {
     u = new URL(String(raw));
@@ -70,8 +71,26 @@ export async function resolvePublicUrl(raw) {
     if (isPrivateIp(host)) throw new ToolError('blocked_target', `refusing to fetch private address ${host}`);
     return { url: u, address: host, family: literal };
   }
-  const addrs = await dns.lookup(host, { all: true }).catch(() => {
-    throw new ToolError('dns_failure', `cannot resolve ${host}`);
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw new ToolError('dns_failure', `dns lookup for ${host} timed out`);
+  const lookup = dns.lookup(host, { all: true });
+  const addrs = await new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new ToolError('dns_failure', `dns lookup for ${host} timed out`));
+    }, remaining);
+    const settle = (fn) => (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(value);
+    };
+    lookup.then(
+      settle(resolve),
+      settle(() => reject(new ToolError('dns_failure', `cannot resolve ${host}`)))
+    );
   });
   const blocked = addrs.find((a) => isPrivateIp(a.address));
   if (blocked) throw new ToolError('blocked_target', `refusing to fetch private address ${blocked.address}`);
@@ -240,7 +259,7 @@ function requestOnce(target, { method, body, accept, timeoutMs, maxBytes }) {
 
 export async function fetchDoc(url, { method = 'GET', body, accept = 'text/html,*/*', timeoutMs = FETCH_TIMEOUT_MS, maxBytes = 4_000_000, cacheTtlMs = CACHE_TTL_MS } = {}) {
   const deadline = Date.now() + timeoutMs;
-  const target = await resolvePublicUrl(url);
+  const target = await resolvePublicUrl(url, { deadline });
   const key = `${method} ${target.url.href} ${body ?? ''}`;
   const cached = cacheGet(key);
   if (cached) return cached;
@@ -270,7 +289,7 @@ export async function fetchDoc(url, { method = 'GET', body, accept = 'text/html,
         reqMethod = 'GET';
         reqBody = undefined;
       }
-      current = await resolvePublicUrl(new URL(res.redirect, current.url).href);
+      current = await resolvePublicUrl(new URL(res.redirect, current.url).href, { deadline });
     }
   })();
 

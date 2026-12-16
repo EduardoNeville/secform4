@@ -22,8 +22,9 @@ curl -s -X POST localhost:8080/v1/run \
 ```
 
 One request per call (`search` makes two: the EDGAR ticker map, then the company
-page), 1 s paced, each fetch bounded by an 8 s absolute budget so the two-fetch
-`search` stays around 18 s, under the gateway's 25 s ceiling; 10-minute TTL cache
+page), 1 s paced, each fetch (DNS, pacing, redirects, body) bounded by an 8 s
+absolute budget so the two-fetch `search` stays around 18 s, under the gateway's
+25 s ceiling; 10-minute TTL cache
 bounded to 100 entries, descriptive
 `OpenoidBot/0.1 (+https://openoid.eduardoneville.com)` User-Agent. Paths that
 `robots.txt` disallows are never fetched; no CAPTCHA, stealth browser, proxy

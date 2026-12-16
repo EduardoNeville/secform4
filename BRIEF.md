@@ -37,7 +37,7 @@ Brief v1, 2026-12-15. Hosted service `secform4` on phalanx, registered at `https
 - `GET /openapi.json` → OpenAPI 3.1 with `POST /v1/run`, the endpoint id enum and an `x-endpoints` block carrying each row's input schema
 - `POST /v1/run` `{"endpoint":"<id>","input":{…}}` → `{"ok":true,"endpoint","data"}` or `{"ok":false,"error":{"code","message"}}`; body limit 1 MB
 - no server-side schema pass: each handler validates its own input and throws `ToolError`; status map: 400 `invalid_input` (bad JSON, missing endpoint, input not an object), 404 `unknown_endpoint`/`not_found`, 405 `method_not_allowed`, 422 handler `ToolError` (`invalid_input`, `not_found`, `rate_limited`, `upstream_error`, `upstream_invalid`, `upstream_changed`, `upstream_unavailable`, `fetch_failure`, `dns_failure`, `blocked_target`), 500 `internal`
-- upstream fetch budget 8 s per `fetchDoc` call, absolute across the pacing wait, redirect hops (max 5) and the full response body read; two-fetch `search` plus its two 1 s pacing waits stays around 18 s, safely below the gateway's 25 s per-backend ceiling; response cap 4 MB; 1 s pacing between live origin requests; identical in-flight fetches are coalesced
+- upstream fetch budget 8 s per `fetchDoc` call, absolute across DNS resolution, the pacing wait, redirect hops (max 5) and the full response body read; two-fetch `search` plus its two 1 s pacing waits stays around 18 s, safely below the gateway's 25 s per-backend ceiling; response cap 4 MB; 1 s pacing between live origin requests; identical in-flight fetches are coalesced
 - 10-minute TTL in-process cache, LRU-bounded to 100 entries
 
 ## Upstream
