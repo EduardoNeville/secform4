@@ -3,7 +3,11 @@
 import { createServer } from 'node:http';
 import { ENDPOINTS, HANDLERS, PROVIDER, ToolError } from './handler.mjs';
 
-const PORT = Number(process.env.PORT) || 8080;
+const rawPort = process.env.PORT ?? '';
+const PORT = rawPort.trim() === '' ? 8080 : Number(rawPort);
+if (!Number.isInteger(PORT) || PORT < 0 || PORT > 65535) {
+  throw new Error(`PORT must be an integer in 0..65535, got ${JSON.stringify(rawPort)}`);
+}
 const HOST = process.env.HOST || '0.0.0.0';
 const MAX_BODY = 1_000_000;
 
@@ -38,10 +42,10 @@ const openapi = {
         },
         responses: {
           200: { description: '{ ok: true, endpoint, data }' },
-          400: { description: '{ ok: false, error: { code: invalid_input } } — body is not JSON, or has no endpoint' },
+          400: { description: '{ ok: false, error: { code: invalid_input } } — body is not JSON, exceeds 1 MB, has no endpoint, or input is not an object' },
           404: { description: '{ ok: false, error: { code: unknown_endpoint } }' },
           405: { description: 'method not allowed on this path' },
-          422: { description: '{ ok: false, error: { code, message } } — the handler rejected the input or the upstream failed' },
+          422: { description: '{ ok: false, error: { code, message } } — the handler rejected the input or the upstream failed (invalid_input, not_found, rate_limited, upstream_error, upstream_invalid, upstream_changed, upstream_unavailable, fetch_failure, dns_failure, blocked_target)' },
           500: { description: '{ ok: false, error: { code: internal } }' },
         },
       },
@@ -118,5 +122,7 @@ const server = createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`secform4 free stand-in on http://${HOST}:${PORT} (${ENDPOINTS.length} endpoints)`);
+  const port = server.address().port;
+  openapi.servers[0].url = `http://localhost:${port}`;
+  console.log(`secform4 free stand-in on http://${HOST}:${port} (${ENDPOINTS.length} endpoints)`);
 });

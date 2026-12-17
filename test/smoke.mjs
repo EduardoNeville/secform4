@@ -2,6 +2,9 @@
 // shape of what comes back. `lib.mjs` caches and paces, so the whole run stays
 // under a minute.
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { fileURLToPath } from 'node:url';
 import { HANDLERS } from '../handler.mjs';
 
 const H = (id) => HANDLERS[`secform4--~${id}`];
@@ -202,6 +205,64 @@ const cases = [
   },
 ];
 
+// One live request through the HTTP surface: spawn the server on an ephemeral
+// port and assert the /v1/run success envelope.
+async function httpEnvelopeCheck() {
+  const child = spawn(process.execPath, [fileURLToPath(new URL('../server.mjs', import.meta.url))], {
+    env: { ...process.env, PORT: '0', HOST: '127.0.0.1' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  try {
+    const port = await new Promise((resolve, reject) => {
+      let out = '';
+      const cleanup = () => {
+        clearTimeout(timer);
+        child.stdout.off('data', onData);
+        child.stderr.off('data', onData);
+        child.off('exit', onExit);
+      };
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(new Error(`server did not listen within 10 s: ${out}`));
+      }, 10_000);
+      const onData = (chunk) => {
+        out += chunk;
+        const match = out.match(/http:\/\/127\.0\.0\.1:(\d+)/);
+        if (match) {
+          cleanup();
+          resolve(Number(match[1]));
+        }
+      };
+      const onExit = (code, signal) => {
+        cleanup();
+        reject(new Error(`server exited before listening (code ${code}, signal ${signal}): ${out}`));
+      };
+      child.stdout.on('data', onData);
+      child.stderr.on('data', onData);
+      child.on('exit', onExit);
+    });
+    const res = await fetch(`http://127.0.0.1:${port}/v1/run`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ endpoint: 'secform4--~get_insider_buys', input: {} }),
+    });
+    const body = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'application/json; charset=utf-8');
+    assert.deepEqual(Object.keys(body).sort(), ['data', 'endpoint', 'ok']);
+    assert.equal(body.ok, true);
+    assert.equal(body.endpoint, 'secform4--~get_insider_buys');
+    assert.ok(Array.isArray(body.data?.transactions), 'data.transactions must be an array');
+    assert.ok(body.data.transactions.length > 5, 'needs > 5 rows');
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = once(child, 'exit');
+      child.kill('SIGTERM');
+      await exited;
+    }
+  }
+}
+
 let passed = 0;
 const failures = [];
 
@@ -217,8 +278,16 @@ for (const { name, run, check } of cases) {
   }
 }
 
+try {
+  await httpEnvelopeCheck();
+  passed += 1;
+} catch (err) {
+  failures.push('http_envelope');
+  console.error(`FAIL http_envelope: ${err.message}`);
+}
+
 if (failures.length) {
-  console.error(`\n${failures.length} of ${cases.length} checks failed: ${failures.join(', ')}`);
+  console.error(`\n${failures.length} of ${cases.length + 1} checks failed: ${failures.join(', ')}`);
   process.exit(1);
 }
 
