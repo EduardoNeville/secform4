@@ -10,6 +10,10 @@ import zlib from 'node:zlib';
 const UA = 'OpenoidBot/0.1 (+https://openoid.eduardoneville.com)';
 const CACHE_TTL_MS = 10 * 60 * 1000;
 const CACHE_MAX_ENTRIES = 100; // LRU: 100 full upstream documents (measured ~40-120 KB each)
+// Absolute per-fetch budget: redirects, pacing wait and the body read all share
+// it. Two-fetch `search` plus two 1 s pacing waits stays ~18 s, under the
+// gateway's 25 s per-backend ceiling.
+export const FETCH_TIMEOUT_MS = 8_000;
 
 export class ToolError extends Error {
   constructor(code, message, details) {
@@ -52,7 +56,8 @@ function isPrivateIp(ip) {
 
 // Invariant: each hop resolves the hostname once, connects to that pinned IP via
 // a custom lookup, and any redirect hop is resolved and validated again before use.
-export async function resolvePublicUrl(raw) {
+// `dns.lookup` has no AbortSignal, so the lookup races the shared fetch deadline.
+export async function resolvePublicUrl(raw, { deadline = Date.now() + FETCH_TIMEOUT_MS } = {}) {
   let u;
   try {
     u = new URL(String(raw));
@@ -66,8 +71,26 @@ export async function resolvePublicUrl(raw) {
     if (isPrivateIp(host)) throw new ToolError('blocked_target', `refusing to fetch private address ${host}`);
     return { url: u, address: host, family: literal };
   }
-  const addrs = await dns.lookup(host, { all: true }).catch(() => {
-    throw new ToolError('dns_failure', `cannot resolve ${host}`);
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw new ToolError('dns_failure', `dns lookup for ${host} timed out`);
+  const lookup = dns.lookup(host, { all: true });
+  const addrs = await new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new ToolError('dns_failure', `dns lookup for ${host} timed out`));
+    }, remaining);
+    const settle = (fn) => (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(value);
+    };
+    lookup.then(
+      settle(resolve),
+      settle(() => reject(new ToolError('dns_failure', `cannot resolve ${host}`)))
+    );
   });
   const blocked = addrs.find((a) => isPrivateIp(a.address));
   if (blocked) throw new ToolError('blocked_target', `refusing to fetch private address ${blocked.address}`);
@@ -103,10 +126,19 @@ function cacheSet(key, doc, ttlMs) {
 // robots.txt asks crawlers for Crawl-delay 10. We issue one request per handler
 // call, so a 1s floor between live origin requests is polite without stalling.
 // Serialising the wait on a queue keeps concurrent callers from racing the gap.
-function pace() {
+// A queued caller whose deadline cannot cover the whole gap gives up instead of
+// waiting past its budget; lastCallAt is left untouched so the floor still holds.
+async function pace(deadline) {
   const turn = paceQueue.then(async () => {
     const wait = 1000 - (Date.now() - lastCallAt);
-    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    if (wait > 0) {
+      const remaining = deadline - Date.now();
+      if (remaining <= wait) {
+        if (remaining > 0) await new Promise((r) => setTimeout(r, remaining));
+        throw new ToolError('fetch_failure', 'fetch timed out waiting for origin pacing');
+      }
+      await new Promise((r) => setTimeout(r, wait));
+    }
     lastCallAt = Date.now();
   });
   paceQueue = turn.catch(() => {});
@@ -181,11 +213,21 @@ function requestOnce(target, { method, body, accept, timeoutMs, maxBytes }) {
   if (target.url.protocol === 'https:' && !isIP(host)) options.servername = host;
   const mod = target.url.protocol === 'https:' ? https : http;
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer;
+    const settle = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(value);
+    };
+    const succeed = (value) => settle(resolve, value);
+    const fail = (err) => settle(reject, err instanceof ToolError ? err : new ToolError('fetch_failure', `${err.name}: ${err.message}`));
     const req = mod.request(options, (res) => {
       const location = res.headers.location;
       if (REDIRECT_CODES.has(res.statusCode) && location) {
         res.resume();
-        resolve({ redirect: location, status: res.statusCode });
+        succeed({ redirect: location, status: res.statusCode });
         return;
       }
       const decoder = decoderFor(res.headers['content-encoding']);
@@ -199,19 +241,25 @@ function requestOnce(target, { method, body, accept, timeoutMs, maxBytes }) {
         decoder?.destroy();
         res.destroy();
       }).then(
-        (text) => resolve({ status: res.statusCode, contentType: res.headers['content-type'] || '', text }),
-        (err) => reject(err instanceof ToolError ? err : new ToolError('fetch_failure', `${err.name}: ${err.message}`))
+        (text) => succeed({ status: res.statusCode, contentType: res.headers['content-type'] || '', text }),
+        (err) => fail(err)
       );
     });
-    req.setTimeout(timeoutMs, () => req.destroy(new ToolError('fetch_failure', `request timed out after ${timeoutMs} ms`)));
-    req.on('error', (err) => reject(err instanceof ToolError ? err : new ToolError('fetch_failure', `${err.name}: ${err.message}`)));
+    // One absolute timer covers connect, headers and the full body read.
+    timer = setTimeout(() => {
+      const err = new ToolError('fetch_failure', `request timed out after ${timeoutMs} ms`);
+      fail(err);
+      req.destroy(err);
+    }, timeoutMs);
+    req.on('error', fail);
     if (body) req.write(body);
     req.end();
   });
 }
 
-export async function fetchDoc(url, { method = 'GET', body, accept = 'text/html,*/*', timeoutMs = 25_000, maxBytes = 4_000_000, cacheTtlMs = CACHE_TTL_MS } = {}) {
-  const target = await resolvePublicUrl(url);
+export async function fetchDoc(url, { method = 'GET', body, accept = 'text/html,*/*', timeoutMs = FETCH_TIMEOUT_MS, maxBytes = 4_000_000, cacheTtlMs = CACHE_TTL_MS } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  const target = await resolvePublicUrl(url, { deadline });
   const key = `${method} ${target.url.href} ${body ?? ''}`;
   const cached = cacheGet(key);
   if (cached) return cached;
@@ -219,12 +267,14 @@ export async function fetchDoc(url, { method = 'GET', body, accept = 'text/html,
   if (pending) return pending;
 
   const request = (async () => {
-    await pace();
+    await pace(deadline);
     let current = target;
     let reqMethod = method;
     let reqBody = body;
     for (let hop = 0; ; hop += 1) {
-      const res = await requestOnce(current, { method: reqMethod, body: reqBody, accept, timeoutMs, maxBytes });
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new ToolError('fetch_failure', `fetch timed out after ${timeoutMs} ms`);
+      const res = await requestOnce(current, { method: reqMethod, body: reqBody, accept, timeoutMs: remaining, maxBytes });
       if (!res.redirect) {
         if (res.status >= 400) {
           const code = res.status === 404 ? 'not_found' : res.status === 429 ? 'rate_limited' : 'upstream_error';
@@ -239,7 +289,7 @@ export async function fetchDoc(url, { method = 'GET', body, accept = 'text/html,
         reqMethod = 'GET';
         reqBody = undefined;
       }
-      current = await resolvePublicUrl(new URL(res.redirect, current.url).href);
+      current = await resolvePublicUrl(new URL(res.redirect, current.url).href, { deadline });
     }
   })();
 

@@ -7,7 +7,7 @@ import http from 'node:http';
 import https from 'node:https';
 import dns from 'node:dns/promises';
 import zlib from 'node:zlib';
-import { fetchDoc, parseTransactionFlowTable, resolvePublicUrl } from '../lib.mjs';
+import { FETCH_TIMEOUT_MS, fetchDoc, parseTransactionFlowTable, resolvePublicUrl } from '../lib.mjs';
 
 const FLOW_HEADER = [
   'Transaction<br>Date', 'Reported<br>DateTime', 'Company', 'Symbol', 'Insider<br>Relationship',
@@ -167,8 +167,10 @@ try {
   assert.ok(times[1] - times[0] >= 900, `fetches were ${times[1] - times[0]} ms apart`);
 
   // Advancing fake clock keeps the pacing queue from sleeping between SSRF cases.
+  // 1 s per tick still clears the 1 s pacing gap while leaving the default 8 s
+  // fetch budget room for a two-hop redirect.
   let fakeNow = realNow();
-  Date.now = () => (fakeNow += 2000);
+  Date.now = () => (fakeNow += 1000);
 
   // SSRF guard: public allowed; loopback/private/link-local/CGNAT/metadata/
   // multicast addresses and non-http schemes rejected.
@@ -290,6 +292,139 @@ try {
   https.request = realHttpsRequest;
   dns.lookup = realLookup;
   Date.now = realNow;
+}
+
+// Timeout budget: real timers, with Date.now shifted by a constant so pacing
+// state left behind by the fake-clock block above is in the past. A constant
+// shift keeps deadline math and elapsed measurements in real time while
+// leaving setTimeout real.
+{
+  let shift = 1_000_000_000;
+  Date.now = () => realNow() + shift;
+  const skipPacing = () => {
+    shift += 5_000;
+  };
+  try {
+    // Search makes two fetches plus two 1 s pacing waits; keep it under the
+    // gateway's 25 s per-backend ceiling.
+    assert.ok(FETCH_TIMEOUT_MS * 2 + 2000 < 25_000, `search worst case ${FETCH_TIMEOUT_MS * 2 + 2000} ms`);
+
+    dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+    // A stalled response (no headers) rejects with fetch_failure inside the
+    // budget and destroys the in-flight request.
+    {
+      let attempted = false;
+      let destroyed = false;
+      http.request = () => {
+        const req = new EventEmitter();
+        req.setTimeout = () => req;
+        req.write = () => true;
+        req.destroy = () => {
+          destroyed = true;
+        };
+        req.end = () => {
+          attempted = true;
+        };
+        return req;
+      };
+      skipPacing();
+      const started = realNow();
+      await assert.rejects(
+        fetchDoc('http://stall.test/hang', { cacheTtlMs: 0, timeoutMs: 120 }),
+        (err) => err.code === 'fetch_failure'
+      );
+      const elapsed = realNow() - started;
+      assert.ok(attempted && destroyed, 'stalled request was attempted and destroyed');
+      assert.ok(elapsed >= 80 && elapsed < 700, `stalled fetch rejected after ${elapsed} ms`);
+    }
+
+    // Redirect chain shares one deadline: first hop answers 302 immediately, the
+    // second hop's DNS lookup spends half the budget, then the second hop hangs.
+    // Independent per-hop timers would take ~2x the budget.
+    {
+      let requests = 0;
+      dns.lookup = async (hostname) => {
+        if (hostname === 'b.test') await new Promise((r) => setTimeout(r, 300));
+        return [{ address: hostname === 'a.test' ? '93.184.216.34' : '93.184.216.35', family: 4 }];
+      };
+      http.request = (options, onResponse) => {
+        requests += 1;
+        const req = new EventEmitter();
+        req.setTimeout = () => req;
+        req.write = () => true;
+        req.destroy = () => {};
+        req.end = () => {
+          if (options.hostname !== 'a.test') return; // second hop hangs
+          queueMicrotask(() => {
+            const res = Readable.from([Buffer.from('')]);
+            res.statusCode = 302;
+            res.headers = { location: 'http://b.test/next' };
+            onResponse(res);
+          });
+        };
+        return req;
+      };
+      skipPacing();
+      const started = realNow();
+      await assert.rejects(
+        fetchDoc('http://a.test/start', { cacheTtlMs: 0, timeoutMs: 600 }),
+        (err) => err.code === 'fetch_failure'
+      );
+      const elapsed = realNow() - started;
+      assert.equal(requests, 2);
+      assert.ok(elapsed >= 550 && elapsed < 800, `redirect chain rejected after ${elapsed} ms`);
+    }
+
+    // A hung DNS lookup is bounded by the same fetch budget and rejects with
+    // dns_failure instead of waiting on the resolver forever.
+    {
+      dns.lookup = () => new Promise(() => {});
+      skipPacing();
+      const started = realNow();
+      await assert.rejects(
+        fetchDoc('http://dns-hang.test/hang', { cacheTtlMs: 0, timeoutMs: 150 }),
+        (err) => err.code === 'dns_failure'
+      );
+      const elapsed = realNow() - started;
+      assert.ok(elapsed >= 100 && elapsed < 700, `dns timeout rejected after ${elapsed} ms`);
+    }
+
+    // Deadline-aware pacing: a fetch queued behind the 1 s gap with a shorter
+    // budget fails with fetch_failure instead of waiting past its budget, and
+    // leaves the pacing watermark intact for the next fetch.
+    {
+      const calls = [];
+      dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+      http.request = stubRequest(() => {
+        calls.push(realNow());
+        return { body: 'paced' };
+      });
+      skipPacing();
+      const first = await fetchDoc('http://pace.test/a', { cacheTtlMs: 0 });
+      assert.equal(first.text, 'paced');
+      const firstAt = calls[0];
+
+      const started = realNow();
+      await assert.rejects(
+        fetchDoc('http://pace.test/b', { cacheTtlMs: 0, timeoutMs: 120 }),
+        (err) => err.code === 'fetch_failure'
+      );
+      assert.ok(realNow() - started < 500, 'over-budget paced fetch failed inside its budget');
+      assert.equal(calls.length, 1, 'over-budget fetch never reached the origin');
+
+      const later = await fetchDoc('http://pace.test/c', { cacheTtlMs: 0, timeoutMs: FETCH_TIMEOUT_MS });
+      assert.equal(later.text, 'paced');
+      assert.equal(calls.length, 2);
+      const gap = calls[1] - firstAt;
+      assert.ok(gap >= 900 && gap < 1500, `next fetch waited ${gap} ms after the last origin call`);
+    }
+  } finally {
+    http.request = realHttpRequest;
+    https.request = realHttpsRequest;
+    dns.lookup = realLookup;
+    Date.now = realNow;
+  }
 }
 
 console.log('unit ok');
